@@ -1,46 +1,56 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROGRAM_VERSION="1.0.0-postgres"
+PROGRAM_VERSION="1.1.0-postgres"
 
+SCRIPT_PATH="$(realpath "${BASH_SOURCE[0]}")"
 CONFIG_FILE="$(pwd)/db.conf"
 PGPASSWORD=""
 
 die() {
-  echo "ERROR: $*" >&2
+  echo "❌ ERROR: $*" >&2
   exit 1
 }
 
 self_update() {
-  current_directory=$pwd
-  cd /tmp
-  if [ -f /tmp/pg-execute ]; then
-    rm /tmp/pg-execute
+  local tmp_file
+  tmp_file="$(mktemp)"
+
+  if ! curl -fsSL "https://raw.githubusercontent.com/Dev-Op5/pg-execute/master/pg-execute" -o "$tmp_file"; then
+    rm -f "$tmp_file"
+    die "Failed to download pg-execute from GitHub."
   fi
-  wget https://raw.githubusercontent.com/Dev-Op5/pg-execute/master/pg-execute
-  chmod +x /tmp/pg-execute
-  sudo cp /tmp/pg-execute /usr/local/bin
-  echo "UPDATE SUCCESSFULLY!"
-  cd $current_directory
-  exit 1
+  chmod +x "$tmp_file"
+
+  if [[ "$(sha1sum "$tmp_file" | awk '{print $1}')" == "$(sha1sum "$SCRIPT_PATH" | awk '{print $1}')" ]]; then
+    echo "pg-execute is already up to date."
+    rm -f "$tmp_file"
+    exit 0
+  fi
+
+  mv "$tmp_file" "$SCRIPT_PATH"
+  chmod +x "$SCRIPT_PATH"
+  echo "✅ pg-execute updated successfully!"
+  exit 0
 }
 
 load_config() {
   [[ -f "$CONFIG_FILE" ]] || die "db.conf not found. Run: pg-execute generate-config"
 
-  while IFS='=' read -r k v; do
-    [[ "$k" =~ ^[[:space:]]*# ]] && continue
-    [[ -z "$k" ]] && continue
-    k="$(echo "$k" | xargs)"
-    v="$(echo "$v" | xargs)"
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "${line// }" ]] && continue
+    k="$(echo "${line%%=*}" | xargs)"
+    v="$(echo "${line#*=}" | xargs)"
     export "$k"="$v"
   done < "$CONFIG_FILE"
 
-  export PGPASSWORD="$db_pass"
+  export PGPASSWORD="${db_pass:-}"
 }
 
 psql_cmd() {
   psql \
+    -v ON_ERROR_STOP=1 \
     --host="$db_host" \
     --port="$db_port" \
     --username="$db_user" \
@@ -70,12 +80,13 @@ PostgreSQL Execute v$PROGRAM_VERSION
 [MISC]
   pg-execute generate-config
   pg-execute show-config
+  pg-execute self-update
   pg-execute -v
 EOF
 }
 
 case "${1:-help}" in
-  help|-h|--help|?)
+  help|-h|--help|\?)
     help
     ;;
 
@@ -83,10 +94,10 @@ case "${1:-help}" in
     echo "pg-execute version $PROGRAM_VERSION"
     ;;
 
-  self-update)
-  	self_update
+  self-update|--self-update)
+    self_update
     ;;
-  
+
   generate-config)
     [[ -f "$CONFIG_FILE" ]] && die "db.conf already exists"
     cat > "$CONFIG_FILE" <<EOF
@@ -100,12 +111,13 @@ EOF
     ;;
 
   show-config)
+    [[ -f "$CONFIG_FILE" ]] || die "db.conf not found"
     cat "$CONFIG_FILE"
     ;;
 
   init)
     load_config
-    read -p "THIS WILL DROP DATABASE '$db_name'. Continue (Y/N): " yn
+    read -r -p "THIS WILL DROP DATABASE '$db_name'. Continue (Y/N): " yn
     [[ "$yn" =~ ^[Yy]$ ]] || exit 0
 
     dropdb   --if-exists -h "$db_host" -p "$db_port" -U "$db_user" "$db_name"
@@ -119,7 +131,7 @@ EOF
 
   migrate)
     load_config
-    read -p "DROP ALL TABLES & OBJECTS. Continue (Y/N): " yn
+    read -r -p "DROP ALL TABLES & OBJECTS. Continue (Y/N): " yn
     [[ "$yn" =~ ^[Yy]$ ]] || exit 0
 
     psql_cmd <<'SQL'
@@ -132,10 +144,8 @@ END $$;
 SQL
 
     psql_cmd -f "1-structure.sql"
-    psql_cmd -c "SET session_replication_role = replica;"
-    psql_cmd -f "2-data.sql"
-    psql_cmd -c "SET session_replication_role = origin;"
-    
+    psql_cmd -c "SET session_replication_role = replica;" -f "2-data.sql" -c "SET session_replication_role = origin;"
+
     for f in routines/*.sql; do
       [[ -f "$f" ]] && psql_cmd -f "$f"
     done
@@ -145,7 +155,7 @@ SQL
 
   routines)
     load_config
-    [[ -d routines ]] || mkdir routines
+    mkdir -p routines
     for f in routines/*.sql; do
       [[ -f "$f" ]] && psql_cmd -f "$f"
     done
@@ -181,7 +191,7 @@ SQL
       --data-only "$db_name" > "$dir/2-data.sql"
 
     if [[ "${2:-}" == "7z" ]]; then
-      7z a -mx9 "$archive" "$dir"
+      7z a -mx5 "$archive" "$dir"
       rm -rf "$dir"
       echo "Backup success: $archive"
     else
@@ -208,14 +218,10 @@ SQL
     psql_cmd -f "$src/1-structure.sql"
 
     echo "Restoring data (triggers disabled)..."
-psql_cmd <<SQL
-SET session_replication_role = replica;
-\i $src/2-data.sql
-SET session_replication_role = origin;
-SQL
+    psql_cmd -c "SET session_replication_role = replica;" -f "$src/2-data.sql" -c "SET session_replication_role = origin;"
 
-    if [[ "$extracted" = true ]]; then
-      read -p "Remove extracted backup folder ($src)? (Y/N): " yn
+    if [[ "$extracted" == true ]]; then
+      read -r -p "Remove extracted backup folder ($src)? (Y/N): " yn
       [[ "$yn" =~ ^[Yy]$ ]] && rm -rf "$src"
     fi
 
